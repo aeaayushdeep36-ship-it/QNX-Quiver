@@ -46,8 +46,9 @@ int main(void)
         if (status == EOK) {
             qv_imu_sample_t sample;
             status = qv_imu_decode(&sample_slot, &sample);
-            if (status == EOK) {
-                if (sample_slot.timestamp_ns > last_source_timestamp) {
+            if (status == EOK && sample_slot.timestamp_ns != UINT64_MAX) {
+                if (sample_slot.timestamp_ns > last_source_timestamp ||
+                    (stale && sample_slot.timestamp_ns != last_source_timestamp)) {
                     last_source_timestamp = sample_slot.timestamp_ns;
                     last_sample = qv_service_monotonic_ns();
                     stale = 0;
@@ -76,17 +77,20 @@ int main(void)
             fprintf(stderr, "QNX-Quiver controller: IMU read: %s\n", strerror(status));
         }
         uint64_t now = qv_service_monotonic_ns();
-        if (now - last_sample > UINT64_C(100000000) && !stale) {
-            qv_ring_slot_t safe_command;
-            ++command_id;
-            if (qv_actuator_encode(&safe_command, 0.0f, 100u, command_id) == EOK &&
-                qv_client_ring_push(&client, QV_RING_ACTUATOR_TX,
-                                    &safe_command) != EOK) {
-                (void)qv_client_counter_add(&client,
-                    QV_COUNTER_QNX_ACTUATOR_DROPPED, 1);
+        if (now - last_sample > UINT64_C(100000000)) {
+            if (!stale || now - last_sample > UINT64_C(1000000000)) {
+                qv_ring_slot_t safe_command;
+                ++command_id;
+                if (qv_actuator_encode(&safe_command, 0.0f, 100u, command_id) == EOK &&
+                    qv_client_ring_push(&client, QV_RING_ACTUATOR_TX,
+                                        &safe_command) != EOK) {
+                    (void)qv_client_counter_add(&client,
+                        QV_COUNTER_QNX_ACTUATOR_DROPPED, 1);
+                }
+                fprintf(stderr, "QNX-Quiver controller: IMU stale; sent safe zero command\n");
+                if (stale) last_sample = now - UINT64_C(100000000);
+                stale = 1;
             }
-            fprintf(stderr, "QNX-Quiver controller: IMU stale; sent safe zero command\n");
-            stale = 1;
         }
         sleep_ms(1);
     }

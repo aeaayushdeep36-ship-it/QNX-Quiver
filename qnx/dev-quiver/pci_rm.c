@@ -324,7 +324,30 @@ static int ring_layout_valid(const qv_ring_region_t *ring)
            ring->control.slot_bytes == QV_RING_SLOT_BYTES;
 }
 
-static int ring_pop(qv_ring_region_t *ring, qv_ring_slot_t *slot)
+static void bar2_write_slot(volatile qv_ring_slot_t *dst,
+                            const qv_ring_slot_t *src)
+{
+    volatile uint64_t *dst_words = (volatile uint64_t *)dst;
+    uint64_t src_words[sizeof(*src) / sizeof(uint64_t)];
+    memcpy(src_words, src, sizeof(src_words));
+    for (size_t i = 0; i < sizeof(src_words) / sizeof(src_words[0]); ++i) {
+        dst_words[i] = src_words[i];
+    }
+}
+
+static void bar2_read_slot(qv_ring_slot_t *dst,
+                           const volatile qv_ring_slot_t *src)
+{
+    const volatile uint64_t *src_words = (const volatile uint64_t *)src;
+    uint64_t dst_words[sizeof(*dst) / sizeof(uint64_t)];
+    for (size_t i = 0; i < sizeof(dst_words) / sizeof(dst_words[0]); ++i) {
+        dst_words[i] = src_words[i];
+    }
+    memcpy(dst, dst_words, sizeof(dst_words));
+}
+
+static int ring_pop(qv_ring_region_t *ring, uint16_t expected_type,
+                    qv_ring_slot_t *slot)
 {
     if (!ring_layout_valid(ring)) {
         return EPROTO;
@@ -337,13 +360,22 @@ static int ring_pop(qv_ring_region_t *ring, qv_ring_slot_t *slot)
     if (tail == head) {
         return EAGAIN;
     }
-    *slot = ring->slots[tail];
+    bar2_read_slot(slot, &ring->slots[tail]);
+    uint32_t head_after = atomic_load_explicit(&ring->control.head,
+                                               memory_order_acquire);
+    if (head_after >= QV_RING_SLOTS) {
+        return EPROTO;
+    }
+    if (slot->sequence == 0u || slot->type != expected_type) {
+        return EPROTO;
+    }
     atomic_store_explicit(&ring->control.tail, (tail + 1u) % QV_RING_SLOTS,
                           memory_order_release);
     return EOK;
 }
 
-static int ring_push(qv_ring_region_t *ring, const qv_ring_slot_t *slot)
+static int ring_push(qv_ring_region_t *ring, uint32_t *next_seq,
+                     const qv_ring_slot_t *slot)
 {
     if (!ring_layout_valid(ring)) {
         return EPROTO;
@@ -359,7 +391,15 @@ static int ring_push(qv_ring_region_t *ring, const qv_ring_slot_t *slot)
                                         memory_order_relaxed);
         return EAGAIN;
     }
-    ring->slots[head] = *slot;
+    qv_ring_slot_t staged = *slot;
+    if (staged.sequence == 0u) {
+        uint32_t seq = *next_seq;
+        if (seq == 0u) seq = 1u;
+        staged.sequence = seq;
+        *next_seq = (seq == UINT32_MAX) ? 1u : (seq + 1u);
+    }
+    bar2_write_slot(&ring->slots[head], &staged);
+    atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&ring->control.head, next_head, memory_order_release);
     return EOK;
 }
@@ -381,19 +421,35 @@ static void fault_write_end(qv_fault_bank_t *faults)
                           memory_order_release);
 }
 
+static uint64_t monotonic_ns(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) return 0;
+    return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
+}
+
 static int fault_snapshot(qv_fault_bank_t *faults,
                           qv_client_faults_t *result_out)
 {
     uint32_t host_before, qnx_before, host_after, qnx_after;
-    for (unsigned attempt = 0; attempt < 10000u; ++attempt) {
+    uint64_t deadline = monotonic_ns() + UINT64_C(5000000);
+    unsigned odd_spins = 0;
+    for (unsigned attempt = 0; attempt < 256u; ++attempt) {
+        if (attempt > 0u && monotonic_ns() >= deadline) {
+            break;
+        }
         host_before = atomic_load_explicit(&faults->host_seq,
                                            memory_order_acquire);
         qnx_before = atomic_load_explicit(&faults->qnx_seq,
                                           memory_order_acquire);
         if (((host_before | qnx_before) & 1u) != 0u) {
+            if (++odd_spins > 8u) {
+                break;
+            }
             (void)sched_yield();
             continue;
         }
+        odd_spins = 0;
         result_out->fault_flags = atomic_load_explicit(&faults->fault_flags,
                                                    memory_order_relaxed);
         result_out->latency_spike_us = atomic_load_explicit(&faults->latency_spike_us,
@@ -505,22 +561,22 @@ static int quiver_devctl(resmgr_context_t *ctp, io_devctl_t *msg,
         if (is_pop) {
             if (request.ring_id != QV_RING_CAN_RX &&
                 request.ring_id != QV_RING_IMU_RX) return EACCES;
-            status = ring_pop(ring, &request.slot);
+            uint16_t expected_type = request.ring_id == QV_RING_CAN_RX
+                                         ? QV_SLOT_TYPE_CAN
+                                         : QV_SLOT_TYPE_IMU;
+            status = ring_pop(ring, expected_type, &request.slot);
             if (status != EOK) return status;
-            if ((request.ring_id == QV_RING_CAN_RX &&
-                 request.slot.type != QV_SLOT_TYPE_CAN) ||
-                (request.ring_id == QV_RING_IMU_RX &&
-                 request.slot.type != QV_SLOT_TYPE_IMU)) return EPROTO;
             memcpy(output, &request, sizeof(request));
             output_bytes = sizeof(request);
         } else {
+            static uint32_t next_seq[QV_RING_COUNT] = {1u, 1u, 1u, 1u};
             if (request.ring_id != QV_RING_CAN_TX &&
                 request.ring_id != QV_RING_ACTUATOR_TX) return EACCES;
             if ((request.ring_id == QV_RING_CAN_TX &&
                  request.slot.type != QV_SLOT_TYPE_CAN) ||
                 (request.ring_id == QV_RING_ACTUATOR_TX &&
                  request.slot.type != QV_SLOT_TYPE_ACTUATOR)) return EINVAL;
-            status = ring_push(ring, &request.slot);
+            status = ring_push(ring, &next_seq[request.ring_id], &request.slot);
             if (status != EOK) return status;
         }
         break;
@@ -844,8 +900,9 @@ int main(int argc, char **argv)
         context = received;
         if (dispatch_handler(context) == -1) {
             perror("QNX-Quiver: dispatch_handler");
-            exit_status = EXIT_FAILURE;
-            break;
+            if (stopping) {
+                break;
+            }
         }
         int health_tick = health_tick_pending != 0;
         health_tick_pending = 0;
@@ -897,12 +954,6 @@ cleanup:
     }
     if (context != NULL && dispatch != NULL) {
         dispatch_context_free(context);
-    }
-    if (attach_id != -1 && dispatch != NULL) {
-        if (resmgr_detach(dispatch, attach_id, _RESMGR_DETACH_ALL) == -1) {
-            perror("QNX-Quiver: resmgr_detach");
-            exit_status = EXIT_FAILURE;
-        }
     }
     if (release_pci(&pci) == EXIT_FAILURE) {
         exit_status = EXIT_FAILURE;

@@ -270,10 +270,17 @@ if ($ActivePolicySource) {
         throw "The full policy source must declare PCI-server type $PciServerType; set -PciServerType if the image uses another name"
     }
     $quiverTypeDeclared = $policyText -match ('(?m)^\s*type\s+' + [regex]::Escape($QuiverManagerType) + '\s*;')
-    if ($PolicySourceIncludesQuiver -and -not $quiverTypeDeclared) {
-        throw "-PolicySourceIncludesQuiver was set, but the source does not declare $QuiverManagerType"
-    }
-    if (-not $PolicySourceIncludesQuiver -and $quiverTypeDeclared) {
+    if ($PolicySourceIncludesQuiver) {
+        $requiredQuiverTypes = @($QuiverManagerType, 'quiver_can_t', 'quiver_imu_t', 'quiver_trace_t')
+        if ($SupervisorMode) {
+            $requiredQuiverTypes += 'quiver_supervisor_t'
+        }
+        foreach ($qType in $requiredQuiverTypes) {
+            if ($policyText -notmatch ('(?m)^\s*type\s+' + [regex]::Escape($qType) + '\s*;')) {
+                throw "-PolicySourceIncludesQuiver was set, but the source does not declare $qType"
+            }
+        }
+    } elseif ($quiverTypeDeclared) {
         throw "The policy source already declares Quiver manager type $QuiverManagerType; pass -PolicySourceIncludesQuiver or use the target policy before Quiver integration"
     }
     if ($policyText -match ('(?m)^\s*type\s+' + [regex]::Escape($DeniedClientType) + '\s*;')) {
@@ -457,5 +464,11 @@ if ($ActivePolicySource) {
 $outputParent = Split-Path $OutputIfs -Parent
 New-Item -ItemType Directory -Force -Path $outputParent | Out-Null
 Copy-Item -LiteralPath $imageInWork -Destination $OutputIfs -Force
+$imageHash = (Get-FileHash -LiteralPath $OutputIfs -Algorithm SHA256).Hash
 Write-Output "PASS: built and inspected software-hotplug test IFS: $OutputIfs"
-Write-Output "Work files: $workRoot"
+Write-Output "SHA256: $imageHash"
+if ($KeepWork) {
+    Write-Output "Work files: $workRoot"
+} else {
+    Remove-Item -LiteralPath $workRoot -Recurse -Force -ErrorAction SilentlyContinue
+}

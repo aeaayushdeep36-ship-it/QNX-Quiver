@@ -21,9 +21,9 @@ class QuiverProtocolTests(unittest.TestCase):
     def test_v3_layout_and_serialized_multi_client_work_sharing(self):
         self.assertEqual(qv.VERSION, 3)
         self.assertEqual(len(self.shared.map), qv.BAR2_BYTES)
-        for sequence in range(20):
-            self.assertTrue(self.shared.ring_push(2, qv.TYPE_IMU, sequence,
-                                                  b"\0" * 24, sequence=sequence))
+        for index in range(20):
+            self.assertTrue(self.shared.ring_push(2, qv.TYPE_IMU, index,
+                                                  b"\0" * 24, sequence=index + 1))
         # The resource manager serializes devctl requests. Separate clients are
         # deliberately work-shared: every record is consumed once in dispatch order.
         first, second = [], []
@@ -33,8 +33,31 @@ class QuiverProtocolTests(unittest.TestCase):
                 break
             (first if slot[0] % 2 == 0 else second).append(slot[0])
         merged = first + second
-        self.assertEqual(sorted(merged), list(range(20)))
+        self.assertEqual(sorted(merged), list(range(1, 21)))
         self.assertEqual(len(set(merged)), 20)
+
+    def test_ring_pop_rejects_zero_sequence_without_advancing_tail(self):
+        base = qv.RING_OFFSETS[3]
+        slot_offset = base + 64
+        qv.struct.pack_into("<IHHQ", self.shared.map, slot_offset, 0, qv.TYPE_ACTUATOR, 0, 123)
+        self.shared.atomic_store32(base, 1)
+        self.assertIsNone(self.shared.ring_pop(3))
+        self.assertEqual(self.shared.atomic_load32(base + 4), 0)
+
+    def test_ring_pop_rejects_corrupt_indices(self):
+        self.shared.atomic_store32(qv.RING_OFFSETS[0], qv.RING_SLOTS)
+        with self.assertRaises(ValueError):
+            self.shared.ring_pop(0)
+
+    def test_python_layout_matches_c_protocol_header(self):
+        header = (Path(__file__).resolve().parents[1] / "include" / "quiver_protocol.h").read_text()
+        self.assertIn(f"UINT32_C(0x{qv.MAGIC:08X})", header)
+        self.assertIn(f"UINT16_C({qv.VERSION})", header)
+        self.assertIn(f"UINT32_C(0x{qv.BAR2_BYTES:x})", header)
+        self.assertIn(f"{qv.RING_SLOTS}u", header)
+        self.assertIn(f"{qv.SLOT_BYTES}u", header)
+        for index, offset in enumerate(qv.RING_OFFSETS):
+            self.assertIn(f"0x{offset:06X}", header, f"missing ring {index} offset")
 
     def test_stalled_snapshot_writer_times_out(self):
         self.shared.atomic_store32(qv.FAULTS + 60, 1)

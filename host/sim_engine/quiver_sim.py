@@ -31,7 +31,6 @@ ACTUATOR_WIRE_BYTES = 24
 ACTUATOR_MAX_TTL_MS = 1000
 CAN_FLAG_CRC_CORRUPT = 0x01
 CAN_FLAG_REMOTE = 0x02
-CAN_FLAG_REMOTE = 0x02
 CAN_FLAG_EXTENDED = 0x04
 CAN_FLAG_FD = 0x08
 FAULT_CAN_BUSOFF = 0x01
@@ -79,6 +78,7 @@ class SharedMemory:
         self.map = mmap.mmap(self.file.fileno(), BAR2_BYTES, access=mmap.ACCESS_WRITE)
         self.base = ctypes.addressof(ctypes.c_char.from_buffer(self.map))
         self._fault_update_lock = threading.Lock()
+        self._next_seq = [1, 1, 1, 1]
         if initialize:
             try:
                 self._initialize_if_empty()
@@ -97,9 +97,13 @@ class SharedMemory:
     def _initialize_if_empty(self) -> None:
         magic = struct.unpack_from("<I", self.map, SUPERBLOCK)[0]
         if magic == MAGIC:
-            version = struct.unpack_from("<H", self.map, SUPERBLOCK + 4)[0]
+            version, superblock_bytes, shared_bytes = struct.unpack_from("<HHI", self.map, SUPERBLOCK + 4)
             if version != VERSION:
                 raise ValueError(f"unsupported protocol version {version}")
+            if superblock_bytes != 64 or shared_bytes != BAR2_BYTES:
+                raise ValueError(
+                    f"unexpected geometry superblock={superblock_bytes} shared={shared_bytes}"
+                )
             return
         if magic != 0:
             raise ValueError(f"unknown shared-memory magic 0x{magic:08x}; refusing to overwrite")
@@ -230,10 +234,15 @@ class SharedMemory:
         base = RING_OFFSETS[ring_index]
         head = self.atomic_load32(base)
         tail = self.atomic_load32(base + 4)
+        if head >= RING_SLOTS or tail >= RING_SLOTS:
+            raise ValueError(f"corrupt ring indices head={head} tail={tail}")
         next_head = (head + 1) % RING_SLOTS
         if next_head == tail:
             self.atomic_store32(base + 8, self.atomic_load32(base + 8) + 1)
             return False
+        if sequence == 0:
+            sequence = self._next_seq[ring_index]
+            self._next_seq[ring_index] = 1 if sequence >= 0xFFFFFFFF else sequence + 1
         slot_offset = base + 64 + head * SLOT_BYTES
         struct.pack_into("<IHHQ", self.map, slot_offset, sequence, slot_type, flags, timestamp_ns)
         self.map[slot_offset + 16:slot_offset + SLOT_BYTES] = bytes(SLOT_DATA)
@@ -245,11 +254,16 @@ class SharedMemory:
         base = RING_OFFSETS[ring_index]
         head = self.atomic_load32(base)
         tail = self.atomic_load32(base + 4)
+        if head >= RING_SLOTS or tail >= RING_SLOTS:
+            raise ValueError(f"corrupt ring indices head={head} tail={tail}")
         if tail == head:
             return None
         slot_offset = base + 64 + tail * SLOT_BYTES
         sequence, slot_type, flags, timestamp_ns = struct.unpack_from("<IHHQ", self.map, slot_offset)
         payload = bytes(self.map[slot_offset + 16:slot_offset + SLOT_BYTES])
+        head_after = self.atomic_load32(base)
+        if head_after >= RING_SLOTS or sequence == 0 or slot_type == 0:
+            return None
         self.atomic_store32(base + 4, (tail + 1) % RING_SLOTS)
         return sequence, slot_type, flags, timestamp_ns, payload
 
@@ -319,12 +333,12 @@ def self_test() -> None:
             assert struct.unpack_from("<I", shared.map, 8)[0] == BAR2_BYTES
             item = b"protocol-self-test"
             for index in range(RING_SLOTS - 1):
-                assert shared.ring_push(2, TYPE_IMU, 123456 + index, item, sequence=index)
+                assert shared.ring_push(2, TYPE_IMU, 123456 + index, item, sequence=index + 1)
             assert not shared.ring_push(2, TYPE_IMU, 999999, item, sequence=999999)
             assert shared.atomic_load32(RING_OFFSETS[2] + 8) == 1
             for index in range(RING_SLOTS - 1):
                 value = shared.ring_pop(2)
-                assert value is not None and value[0] == index
+                assert value is not None and value[0] == index + 1
             assert shared.ring_push(2, TYPE_IMU, 222222, item, sequence=7)
             value = shared.ring_pop(2)
             assert value is not None
@@ -403,8 +417,12 @@ def run_simulator(shared: SharedMemory, hz: int, duration: float | None = None,
     try:
         while not command["quit"] and (stop_at is None or time.monotonic() < stop_at):
             now_ns = time.monotonic_ns()
-            _, flags, fault_values = shared.fault_snapshot()
-            latency_us = fault_values[0]
+            try:
+                _, flags, fault_values = shared.fault_snapshot()
+                latency_us = fault_values[0]
+            except TimeoutError:
+                flags = 0
+                latency_us = 0
             actuator = shared.ring_pop(3)
             if actuator is not None:
                 _, actuator_type, _, _, actuator_payload = actuator

@@ -2,6 +2,7 @@
 #define QNX_QUIVER_CLIENT_H
 
 #include <devctl.h>
+#include <pthread.h>
 #include <stdint.h>
 
 #include "quiver_protocol.h"
@@ -107,6 +108,8 @@ _Static_assert(sizeof(qv_client_counter_add_t) == 16u,
 typedef struct {
     int fd;
     int open_flags;
+    int lock_initialized;
+    pthread_mutex_t lock;
     char path[QV_CLIENT_PATH_CAPACITY];
 } qv_client_t;
 

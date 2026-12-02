@@ -34,7 +34,7 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
     qv_client_t client = {.fd = -1};
-    int status = qv_client_open(&client, QV_CLIENT_DEVICE_PATH, O_RDONLY);
+    int status = qv_client_open(&client, QV_CLIENT_DEVICE_PATH, O_RDWR);
     if (status != EOK) {
         fprintf(stderr, "QNX-Quiver IMU: open /dev/quiver: %s\n", strerror(status));
         return EXIT_FAILURE;
@@ -51,15 +51,20 @@ int main(int argc, char **argv)
         if (status == EOK) {
             qv_imu_sample_t sample;
             status = qv_imu_decode(&slot, &sample);
-            if (status != EOK) {
+            if (status != EOK || slot.timestamp_ns == UINT64_MAX) {
                 fprintf(stderr, "QNX-Quiver IMU: rejected malformed sample\n");
-                (void)qv_client_counter_add(&client,
-                                             QV_COUNTER_QNX_IMU_DROPPED, 1);
+                int cnt_status = qv_client_counter_add(&client,
+                                                       QV_COUNTER_QNX_IMU_DROPPED, 1);
+                if (cnt_status != EOK) {
+                    fprintf(stderr, "QNX-Quiver IMU: counter_add: %s\n",
+                            strerror(cnt_status));
+                }
                 sleep_ms(1);
                 continue;
             }
             uint64_t receive_time = qv_service_monotonic_ns();
-            if (slot.timestamp_ns > last_source_timestamp) {
+            if (slot.timestamp_ns > last_source_timestamp ||
+                (stale_reported && slot.timestamp_ns != last_source_timestamp)) {
                 last_source_timestamp = slot.timestamp_ns;
                 last_sample = receive_time;
                 stale_reported = 0;
@@ -71,8 +76,12 @@ int main(int argc, char **argv)
         } else if (status != EAGAIN && status != EWOULDBLOCK) {
             fprintf(stderr, "QNX-Quiver IMU: ring read: %s\n", strerror(status));
             if (status == EPROTO) {
-                (void)qv_client_counter_add(&client,
-                                             QV_COUNTER_QNX_IMU_DROPPED, 1);
+                int cnt_status = qv_client_counter_add(&client,
+                                                       QV_COUNTER_QNX_IMU_DROPPED, 1);
+                if (cnt_status != EOK) {
+                    fprintf(stderr, "QNX-Quiver IMU: counter_add: %s\n",
+                            strerror(cnt_status));
+                }
             }
         }
         uint64_t now = qv_service_monotonic_ns();

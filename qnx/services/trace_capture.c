@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include "quiver_services.h"
@@ -37,6 +38,12 @@ int main(int argc, char **argv)
             goto usage;
         }
     }
+    struct stat existing;
+    if (strncmp(path, "/dev/", 5) == 0 ||
+        (stat(path, &existing) == 0 && !S_ISREG(existing.st_mode))) {
+        fprintf(stderr, "QNX-Quiver trace: refusing non-regular output path: %s\n", path);
+        return EXIT_FAILURE;
+    }
     FILE *output = fopen(path, "w");
     if (output == NULL) {
         fprintf(stderr, "QNX-Quiver trace: open %s: %s\n", path, strerror(errno));
@@ -53,6 +60,7 @@ int main(int argc, char **argv)
           output);
     uint64_t started = qv_service_monotonic_ns();
     unsigned long records = 0ul;
+    unsigned consecutive_errors = 0u;
     int last_status = EOK;
     puts("QNX-Quiver trace capture online.");
     while (records < max_records &&
@@ -61,6 +69,7 @@ int main(int argc, char **argv)
         qv_client_faults_t f;
         status = qv_client_get_faults(&client, &f);
         if (status == EOK) {
+            consecutive_errors = 0u;
             (void)fprintf(output,
                 "%llu,%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%u,%u,%llu,%llu\n",
                 (unsigned long long)qv_service_monotonic_ns(), f.fault_flags,
@@ -77,9 +86,18 @@ int main(int argc, char **argv)
             (void)fflush(output);
             ++records;
             last_status = EOK;
-        } else if (status != EAGAIN && status != last_status) {
-            fprintf(stderr, "QNX-Quiver trace: fault snapshot: %s\n", strerror(status));
-            last_status = status;
+        } else {
+            if (status != EAGAIN && status != last_status) {
+                fprintf(stderr, "QNX-Quiver trace: fault snapshot: %s\n", strerror(status));
+                last_status = status;
+            }
+            if (duration_s == 0u && ++consecutive_errors >= 100u) {
+                fprintf(stderr, "QNX-Quiver trace: aborting after %u consecutive errors\n",
+                        consecutive_errors);
+                qv_client_close(&client);
+                fclose(output);
+                return EXIT_FAILURE;
+            }
         }
         sleep_ms(100);
     }

@@ -62,8 +62,8 @@ build/qnx_quiver_policy_fragment.bin: qnx/security/qnx_quiver.policy
 	$(SECPOLCOMPILE) -o $@ $<
 
 host-test:
-	python3 -m unittest discover -s tests -v
-	python3 host/sim_engine/quiver_sim.py --self-test
+	PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
+	PYTHONDONTWRITEBYTECODE=1 python3 -B host/sim_engine/quiver_sim.py --self-test
 
 clean:
-	$(RM) build/protocol-check build/quiver-pci-service build/quiver-pci-rm build/quiver-client.o build/quiver-client-probe build/quiver-client-denied-probe build/dev-can-quiver build/quiver-can-probe build/quiver-can-saturation-probe build/quiver-imu build/quiver-actuator build/quiver-trace build/quiver-controller build/quiver-supervisor build/qnx_quiver_policy_fragment.bin
+	$(RM) build/protocol-check build/quiver-pci-service build/quiver-pci-rm build/quiver-pci-db-probe build/quiver-client.o build/quiver-client-probe build/quiver-client-denied-probe build/dev-can-quiver build/quiver-can-probe build/quiver-can-saturation-probe build/quiver-imu build/quiver-actuator build/quiver-trace build/quiver-controller build/quiver-supervisor build/qnx_quiver_policy_fragment.bin

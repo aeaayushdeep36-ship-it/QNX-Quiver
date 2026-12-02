@@ -220,11 +220,12 @@ def main():
                   "the guest PCI server did not restore its resources.", file=sys.stderr)
             return 2
         if args.acpi_eject_ack:
-            print("PASS: QEMU removed and reinserted ivshmem with assigned BARs after "
-                  "a host-injected ACPI eject acknowledgment.")
+            print("QMP_OK (UNVERIFIED on guest): QEMU removed and reinserted ivshmem "
+                  "with assigned BARs after a host-injected ACPI eject acknowledgment.")
             print("This does not verify that QNX handled the eject notification.")
         else:
-            print(f"PASS: QEMU ivshmem removed and reinserted on {insert_bus}.")
+            print(f"QMP_OK (guest verification pending): QEMU ivshmem removed and "
+                  f"reinserted on {insert_bus}.")
         print("Guest-side proof still requires /dev/quiver withdrawal and reacquisition checks.")
         return 0
     finally:

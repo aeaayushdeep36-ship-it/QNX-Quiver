@@ -14,7 +14,7 @@ qemu\build_hotplug_test_ifs.ps1 `
   -OutputIfs build\ifs-quiver-policy-test.bin
 ```
 
-The builder compiles the combined policy as an immutable policy, includes it at `/proc/boot/secpol.bin`, pushes it before the persistent services start, and launches `pci-server` and the Quiver manager under their configured types. It rejects the supervisor profile because its children currently inherit one type. Provide the actual target policy source and PCI-server type; do not use a synthetic `unrestricted` policy as an enforcement test.
+The builder compiles the combined policy as an immutable policy, includes it at `/proc/boot/secpol.bin`, pushes it before the persistent services start, and launches `pci-server` and the Quiver manager (or `quiver-supervisor` under `-SupervisorMode`, which spawns its children under their own least-privilege types) under their configured types. Provide the actual target policy source and PCI-server type; do not use a synthetic `unrestricted` policy as an enforcement test.
 
 For a disposable policy probe image, the builder includes the positive `quiver-client-probe` and the negative `quiver-client-denied-probe`. After confirming `/dev/quiver` is online, run:
 

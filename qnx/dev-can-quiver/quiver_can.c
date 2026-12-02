@@ -153,10 +153,15 @@ static int poll_host_can(CAN_MSG *message)
     if (status != EOK) {
         return status;
     }
+    uint32_t mid = (uint32_t)slot.payload[0] |
+                   ((uint32_t)slot.payload[1] << 8) |
+                   ((uint32_t)slot.payload[2] << 16) |
+                   ((uint32_t)slot.payload[3] << 24);
+    int is_ext = (slot.payload[5] & QV_CAN_WIRE_FLAG_EXTENDED) != 0;
     if (slot.type != QV_SLOT_TYPE_CAN ||
         (slot.payload[5] & QV_CAN_WIRE_FLAG_FD) == 0 ||
-        !can_fd_length_valid(slot.payload[4])) {
-        (void)qv_client_counter_add(&g_can.client, QV_COUNTER_QNX_CAN_RX, 1);
+        !can_fd_length_valid(slot.payload[4]) ||
+        mid > (is_ext ? UINT32_C(0x1fffffff) : UINT32_C(0x7ff))) {
         record_drop();
         return EPROTO;
     }
@@ -169,6 +174,8 @@ static int poll_host_can(CAN_MSG *message)
 static void *can_rx_worker(void *unused)
 {
     (void)unused;
+    int last_err = 0;
+    unsigned err_suppressed = 0;
     while (!g_can.rx_stop) {
         qv_client_faults_t faults;
         int fault_status = qv_client_get_faults(&g_can.client, &faults);
@@ -178,6 +185,8 @@ static void *can_rx_worker(void *unused)
         CAN_MSG message;
         int status = poll_host_can(&message);
         if (status == EOK) {
+            last_err = 0;
+            err_suppressed = 0;
             int queue_overflow = 0;
             pthread_mutex_lock(&g_rx_lock);
             if (g_rx_count == QV_CAN_RX_QUEUE_SIZE) {
@@ -194,8 +203,18 @@ static void *can_rx_worker(void *unused)
             continue;
         }
         if (status != EAGAIN) {
-            fprintf(stderr, "QNX-Quiver CAN: RX service error: %s\n",
-                    strerror(status));
+            if (status != last_err || (err_suppressed & 0x1ffu) == 0u) {
+                fprintf(stderr, "QNX-Quiver CAN: RX service error: %s\n",
+                        strerror(status));
+                last_err = status;
+                err_suppressed = 0;
+            }
+            ++err_suppressed;
+            if (status == ENOENT || status == ENODEV || status == EBADF) {
+                const struct timespec backoff = {.tv_sec = 0, .tv_nsec = 50000000L};
+                (void)nanosleep(&backoff, NULL);
+                continue;
+            }
         }
         if (sleep_poll_interval() == -1 && errno != EINTR) {
             fprintf(stderr, "QNX-Quiver CAN: RX poll sleep: %s\n", strerror(errno));
@@ -269,8 +288,10 @@ static void *watch_libcan_sigterm(void *unused)
 static void can_transmit(CANDEV *cdev)
 {
     canmsg_t *element;
-    (void)cdev;
-    while ((element = canmsg_dequeue_element(g_can.tx.msg_queue)) != NULL) {
+    if (cdev == NULL || cdev->msg_queue == NULL || cdev->free_queue == NULL) {
+        return;
+    }
+    while ((element = canmsg_dequeue_element(cdev->msg_queue)) != NULL) {
         qv_ring_slot_t slot;
         int status = can_msg_to_slot(&element->cmsg, &slot);
         if (status == EOK) {
@@ -291,7 +312,7 @@ static void can_transmit(CANDEV *cdev)
             record_drop();
             fprintf(stderr, "QNX-Quiver CAN: transmit dropped: %s\n", strerror(status));
         }
-        canmsg_queue_element(g_can.tx.free_queue, element);
+        canmsg_queue_element(cdev->free_queue, element);
     }
 }
 
@@ -301,6 +322,10 @@ static int can_devctl(CANDEV *cdev, io_devctl_t *msg)
         qv_can_status_t *out = _IO_OUTPUT_PAYLOAD(msg);
         if (out == NULL) {
             errno = EFAULT;
+            return -1;
+        }
+        if ((size_t)msg->i.nbytes < sizeof(*out)) {
+            errno = EINVAL;
             return -1;
         }
         qv_client_faults_t faults;
@@ -350,6 +375,10 @@ static int can_devctl(CANDEV *cdev, io_devctl_t *msg)
             errno = EFAULT;
             return -1;
         }
+        if ((size_t)msg->i.nbytes < sizeof(*out)) {
+            errno = EINVAL;
+            return -1;
+        }
         int status = pop_rx_message(
             out, msg->i.dcmd == CAN_DEVCTL_RX_FRAME_RAW_BLOCK);
         if (status != EOK) {
@@ -365,9 +394,8 @@ static int can_devctl(CANDEV *cdev, io_devctl_t *msg)
 
 static CANDEV *can_event_handler(void *const handle, const int code)
 {
-    (void)handle;
     (void)code;
-    return NULL;
+    return (CANDEV *)handle;
 }
 
 static int init_can_device(CANDEV *device, CANDEV_TYPE type, int unit)

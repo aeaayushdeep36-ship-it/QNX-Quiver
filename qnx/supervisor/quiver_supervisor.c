@@ -43,6 +43,12 @@ static uint64_t monotonic_ns(void)
     return (uint64_t)now.tv_sec * UINT64_C(1000000000) + (uint64_t)now.tv_nsec;
 }
 
+static void sleep_ms_unconditional(unsigned ms)
+{
+    struct timespec delay = {(time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L};
+    while (nanosleep(&delay, &delay) == -1 && errno == EINTR) { }
+}
+
 static void sleep_ms(unsigned ms)
 {
     struct timespec delay = {(time_t)(ms / 1000u), (long)(ms % 1000u) * 1000000L};
@@ -177,7 +183,7 @@ static void stop_children(child_t children[], size_t count)
     }
     uint64_t deadline = monotonic_ns() + UINT64_C(5000000000);
     while (monotonic_ns() < deadline && any_children_running(children, count)) {
-        sleep_ms(50);
+        sleep_ms_unconditional(50);
     }
     for (size_t i = 0; i < count; ++i) {
         if (children[i].pid > 0 && process_exists(children[i].pid)) {
@@ -194,7 +200,7 @@ static void stop_children(child_t children[], size_t count)
             }
         }
         if (!running || monotonic_ns() >= deadline) break;
-        sleep_ms(20);
+        sleep_ms_unconditional(20);
     }
     for (size_t i = 0; i < count; ++i) {
         if (children[i].pid > 0 && process_exists(children[i].pid)) {
